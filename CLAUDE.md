@@ -39,6 +39,8 @@ Dados do laboratório atual (IP, domínio de teste): ver `CLAUDE.local.md` (fora
   Por quê: na invasão do servidor CloudPanel (2026-11) o webshell virou root via sudo e o backdoor (gsocket) persistia no crontab/.bashrc do usuário do site.
 - **`/etc/cron.allow` = root**: usuários de site não usam `crontab`; tarefas de site em `/etc/cron.d/<usuario>`.
 - **WordPress: `disable_functions` (exec, system, shell_exec, passthru, proc_open, popen, pcntl_exec) no pool**. Laravel/PHP genérico não (apps próprios podem usar exec — ex. pdftotext; `poppler-utils` instalado pelo setup).
+- **Sites estáticos (`site create --static`)**: HTML/CSS/JS, sem pool PHP e sem banco; qualquer `.php` dá 404. É o tipo preferido quando não há necessidade de CMS/backend (menor superfície de ataque). Redirects puros (sem pasta/banco) ficam em vhost manual em `sites-available`, fora do `site`.
+- **Spam indexado por invasores**: o Google continua pedindo URLs de spam criadas na invasão (ex.: `/pin/<código>`), e cada 404 de WordPress custa ~3 s de PHP — saturou o pool. Solução: `/etc/nginx/sites-custom/<dominio>/spam-410.conf` com `location ^~ /prefixo/ { access_log off; return 410; }` (410 sem PHP; também acelera a remoção do índice). Antes de bloquear, conferir que nenhum slug real usa o prefixo.
 - **Laravel: nginx só executa `/index.php`**; qualquer outro `.php` em `public/` → 404 (no CloudPanel havia ~15 webshells em `public/`).
 - **umask 0007 em todo lugar** (systemd override do php-fpm, `internal-sftp -u 0007`, `as_site`): arquivos criados por PHP e por SFTP ficam editáveis pelo grupo. Bug já ocorrido: `umask 077` vazou de uma função e deixou tudo ilegível para o nginx — nunca usar `umask` global fora de subshell.
 

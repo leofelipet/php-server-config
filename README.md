@@ -28,6 +28,7 @@ Pode rodar de novo quantas vezes quiser. Variáveis opcionais: `PHP_VERSIONS="8.
 ```bash
 site create exemplo.com.br --wordpress --alias www.exemplo.com.br   # WordPress pronto (pt_BR)
 site create app.exemplo.com.br --laravel                            # estrutura vazia p/ Laravel
+site create lp.exemplo.com.br --static                              # HTML/CSS/JS puro: sem PHP, sem banco
 site create app.exemplo.com.br --laravel --git git@github.com:org/app.git
 site list
 site info exemplo.com.br            # credenciais do banco / WP

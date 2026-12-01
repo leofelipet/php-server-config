@@ -126,10 +126,15 @@ apply_user_shell() {
 }
 
 write_vhost() {
-  local names="$DOMAIN${ALIASES:+ $ALIASES}" snippet php_loc
+  local names="$DOMAIN${ALIASES:+ $ALIASES}" snippet php_loc snippet_inc
   case $TYPE in wordpress) snippet=wordpress ;; laravel) snippet=laravel ;; *) snippet=generic ;; esac
+  snippet_inc="include snippets/$snippet.conf;"
+  # Estático: nenhum PHP (sem pool, sem fastcgi); qualquer .php dá 404
+  if [[ $TYPE == static ]]; then
+    snippet_inc='location / { try_files $uri $uri/ =404; }'
+    php_loc='location ~ \.php$ { return 404; }'
   # Laravel: só o front controller executa PHP; qualquer outro .php em public/ (ex.: webshell) dá 404
-  if [[ $TYPE == laravel ]]; then
+  elif [[ $TYPE == laravel ]]; then
     php_loc="location = /index.php {
         include snippets/php-site.conf;
         fastcgi_pass unix:$(sock_of);
@@ -170,7 +175,7 @@ server {
     location ^~ /.well-known/acme-challenge/ { root /var/www/acme; default_type text/plain; }
     include /etc/nginx/sites-custom/$DOMAIN/*.conf;
     include snippets/site-security.conf;
-    include snippets/$snippet.conf;
+    $snippet_inc
 
     $php_loc
 }
@@ -196,13 +201,22 @@ placeholder_page() {
 EOF
 }
 
+placeholder_static() {
+  cat <<EOF
+<!doctype html><html lang="pt-br"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>$DOMAIN</title>
+<body style="font-family:sans-serif;max-width:40rem;margin:4rem auto;padding:0 1rem">
+<h1>$DOMAIN</h1><p>Site estático criado. Envie os arquivos via SFTP.</p></body></html>
+EOF
+}
+
 # ---------------------------------------------------------------- comandos
 cmd_help() {
   cat <<EOF
 ${c_b}site${c_0} — gerenciador de sites sem painel
 
 ${c_b}Sites${c_0}
-  site create <dominio> [--wordpress|--laravel|--php] [opções]
+  site create <dominio> [--wordpress|--laravel|--php|--static] [opções]
+        --static            site estático (HTML/CSS/JS): sem PHP, sem banco — o mais seguro
         --php-version X     versão PHP (padrão $DEFAULT_PHP)
         --alias "a b"       nomes adicionais (ex: "www.exemplo.com.br")
         --user nome         usuário Linux (padrão: derivado do domínio)
@@ -258,6 +272,7 @@ cmd_create() {
       --wordpress|--wp) TYPE=wordpress ;;
       --laravel)        TYPE=laravel ;;
       --php)            TYPE=php ;;
+      --static)         TYPE=static ;;
       --php-version)    PHP=$2; shift ;;
       --alias|--aliases) ALIASES=$2; shift ;;
       --user)           SITE_USER=$2; shift ;;
@@ -274,8 +289,9 @@ cmd_create() {
   done
   [[ $TYPE == wordpress ]] && with_db=1
   [[ $TYPE == wordpress && -n $git_url ]] && die "--git não se aplica a --wordpress"
+  if [[ $TYPE == static ]]; then with_db=0; PHP=""; fi   # estático: sem PHP e sem banco
   for a in $ALIASES; do valid_domain "$a" || die "alias inválido: $a"; done
-  php_installed "$PHP" || die "PHP $PHP não instalado (use: site php-install $PHP)"
+  [[ $TYPE == static ]] || php_installed "$PHP" || die "PHP $PHP não instalado (use: site php-install $PHP)"
 
   DOMAIN=$d
   SITE_USER=${SITE_USER:-$(user_from_domain "$d")}
@@ -289,7 +305,7 @@ cmd_create() {
     [[ -n $(sql "SHOW DATABASES LIKE '$DB_NAME'") ]] && die "banco '$DB_NAME' já existe"
   fi
 
-  log "Criando $DOMAIN ($TYPE, PHP $PHP, usuário $SITE_USER)"
+  log "Criando $DOMAIN ($TYPE${PHP:+, PHP $PHP}, usuário $SITE_USER)"
 
   # usuário e diretórios
   # sem shell de login: comandos rodam via "site run/shell" (runuser); deploy por SSH: site deploy-key
@@ -347,6 +363,9 @@ PHP
       save_site
       ok "WordPress instalado"
       ;;
+    static)
+      placeholder_static | install -o "$SITE_USER" -g "$SITE_USER" -m 660 /dev/stdin "$SITE_DIR/htdocs/index.html"
+      ;;
     laravel|php)
       if [[ -n $git_url ]]; then
         ( cd "$SITE_DIR/htdocs" && as_site git clone --quiet "$git_url" . ) || die "falha ao clonar $git_url"
@@ -359,14 +378,16 @@ PHP
       ;;
   esac
 
-  # PHP-FPM, SSL, nginx
-  write_pool "$PHP"
-  systemctl reload "php$PHP-fpm"
-  wait_socket
+  # PHP-FPM (exceto estático), SSL, nginx
+  if [[ $TYPE != static ]]; then
+    write_pool "$PHP"
+    systemctl reload "php$PHP-fpm"
+    wait_socket
+  fi
   self_signed_cert
   write_vhost
   reload_nginx
-  ok "PHP-FPM e nginx"
+  ok "${PHP:+PHP-FPM e }nginx"
   if (( with_ssl )); then
     letsencrypt_issue || warn "SSL: mantido certificado provisório. Quando o DNS estiver apontado rode: site ssl $DOMAIN"
   fi
@@ -376,7 +397,7 @@ PHP
   cat <<EOF
   Diretório  : $SITE_DIR/htdocs   (web root: $(webroot_of))
   Usuário    : $SITE_USER
-  PHP        : $PHP
+  PHP        : ${PHP:-nenhum (site estático)}
 EOF
   if (( with_db )); then cat <<EOF
   Banco      : $DB_NAME   usuário: $DB_USER   senha: $DB_PASS   host: localhost
@@ -401,7 +422,7 @@ cmd_list() {
   local f
   for f in "$SITES_DIR"/*.env; do
     [[ -e $f ]] || continue
-    ( . "$f"; printf '%-40s %-10s %-5s %-24s\n' "$DOMAIN" "$TYPE" "$PHP" "$SITE_USER" )
+    ( . "$f"; printf '%-40s %-10s %-5s %-24s\n' "$DOMAIN" "$TYPE" "${PHP:--}" "$SITE_USER" )
   done
 }
 
@@ -410,7 +431,7 @@ cmd_info() {
   cat <<EOF
 Domínio    : $DOMAIN ${ALIASES:+(aliases: $ALIASES)}
 Tipo       : $TYPE
-PHP        : $PHP   (socket $(sock_of))
+PHP        : ${PHP:+$PHP   (socket $(sock_of))}${PHP:-nenhum (site estático)}
 Usuário    : $SITE_USER
 Diretório  : $SITE_DIR/htdocs   (web root: $(webroot_of))
 Logs       : $SITE_DIR/logs/
@@ -444,8 +465,10 @@ cmd_delete() {
   rm -f "/etc/ssl/sites/$DOMAIN.crt" "/etc/ssl/sites/private/$DOMAIN.key"
   [[ -d /etc/letsencrypt/live/$DOMAIN ]] && certbot delete --cert-name "$DOMAIN" --non-interactive >/dev/null 2>&1 || true
   reload_nginx
-  rm -f "/etc/php/$PHP/fpm/pool.d/$DOMAIN.conf"
-  systemctl reload "php$PHP-fpm"
+  if [[ -n $PHP ]]; then
+    rm -f "/etc/php/$PHP/fpm/pool.d/$DOMAIN.conf"
+    systemctl reload "php$PHP-fpm"
+  fi
   if [[ -n $DB_NAME ]]; then
     sql "DROP DATABASE IF EXISTS \`$DB_NAME\`; DROP USER IF EXISTS '$DB_USER'@'localhost'; DROP USER IF EXISTS '$DB_USER'@'127.0.0.1';"
   fi
@@ -461,6 +484,7 @@ cmd_delete() {
 cmd_php() {
   need_root
   load_site "${1:-}"; local v=${2:-}
+  [[ $TYPE == static ]] && die "$DOMAIN é um site estático (sem PHP)"
   [[ -n $v ]] || die "uso: site php <dominio> <versão>"
   php_installed "$v" || die "PHP $v não instalado (use: site php-install $v)"
   [[ $v == "$PHP" ]] && { ok "já está em PHP $v"; return; }
@@ -699,8 +723,9 @@ cmd_regen() {
     local f; for f in "$SITES_DIR"/*.env; do [[ -e $f ]] && "$0" regen "$(basename "$f" .env)"; done; return
   fi
   load_site "$d"
-  write_vhost; write_pool "$PHP"; apply_user_shell
-  systemctl reload "php$PHP-fpm"; reload_nginx
+  write_vhost; apply_user_shell
+  if [[ $TYPE != static ]]; then write_pool "$PHP"; systemctl reload "php$PHP-fpm"; fi
+  reload_nginx
   ok "configuração de $DOMAIN regerada"
 }
 
