@@ -25,6 +25,7 @@ DEFAULT_PHP="${DEFAULT_PHP:-8.4}"
 TIMEZONE="${TIMEZONE:-America/Sao_Paulo}"
 SWAP_SIZE="${SWAP_SIZE:-2G}"
 UPLOAD_MAX="${UPLOAD_MAX:-1024}"
+CF_ONLY="${CF_ONLY:-1}"   # 1 = portas 80/443 só para a Cloudflare (todos os sites "proxied")
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export DEBIAN_FRONTEND=noninteractive
@@ -48,7 +49,7 @@ apt-get install -y -q \
   ca-certificates curl wget gnupg lsb-release apt-transport-https \
   git unzip zip zstd rsync htop ncdu less vim nano jq openssl acl \
   ufw fail2ban python3-systemd unattended-upgrades apt-listchanges \
-  cron logrotate
+  cron logrotate poppler-utils
 ok "pacotes base"
 
 # swap
@@ -279,6 +280,25 @@ if ! cmp -s "$tmp" "$out"; then
   nginx -t -q && systemctl reload nginx
 fi
 rm -f "$tmp"
+
+# Firewall: com CF_ONLY=1 (padrão, /etc/site/site.conf) as portas 80/443 só aceitam a Cloudflare —
+# ninguém acessa a origem direto pelo IP. Todos os registros DNS precisam estar "proxied".
+CF_ONLY=1; [[ -f /etc/site/site.conf ]] && . /etc/site/site.conf
+command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active" || exit 0
+if [[ $CF_ONLY == 1 ]]; then
+  for ip in $v4 $v6; do ufw allow proto tcp from "$ip" to any port 80,443 comment cloudflare >/dev/null; done
+  # remove faixas que saíram da lista da Cloudflare
+  ufw status | awk '/# cloudflare/ {for (i=1;i<=NF;i++) if ($i=="ALLOW") {print $(i+1); break}}' | sort -u |
+  while read -r src; do
+    grep -qxF "$src" <<<"$v4"$'\n'"$v6" || ufw delete allow proto tcp from "$src" to any port 80,443 >/dev/null
+  done
+  # só depois de liberar a Cloudflare, fecha o acesso geral
+  ufw delete allow 80/tcp  >/dev/null 2>&1 || true
+  ufw delete allow 443/tcp >/dev/null 2>&1 || true
+else
+  ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null
+  ufw status numbered | awk -F'[][]' '/# cloudflare/ {print $2}' | sort -rn | while read -r n; do ufw --force delete "$n" >/dev/null; done
+fi
 EOF
 chmod 755 /usr/local/sbin/update-cloudflare-ips
 /usr/local/sbin/update-cloudflare-ips || true
@@ -299,6 +319,7 @@ WWW_ROOT="/srv/www"
 BACKUP_DIR="/var/backups/sites"
 TIMEZONE="$TIMEZONE"
 UPLOAD_MAX="$UPLOAD_MAX"
+CF_ONLY="$CF_ONLY"
 EOF
 install -m 755 "$SCRIPT_DIR/bin/site" /usr/local/sbin/site
 ok "/usr/local/sbin/site instalado"
@@ -354,6 +375,7 @@ ok "MariaDB $(mariadb --version | grep -oP '\d+\.\d+\.\d+-MariaDB' | head -1)"
 # -----------------------------------------------------------------------------
 log "SSH / SFTP"
 getent group sftponly >/dev/null || groupadd --system sftponly
+getent group siteusers >/dev/null || groupadd --system siteusers
 install -d -m 755 /etc/ssh/authorized_keys
 
 cat > /etc/ssh/sshd_config.d/10-hardening.conf <<'EOF'
@@ -367,6 +389,20 @@ LoginGraceTime 30
 X11Forwarding no
 # chaves dos usuários SFTP ficam em /etc/ssh/authorized_keys/<usuario>
 AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys/%u
+EOF
+
+# Usuários donos dos sites (grupo siteusers): sem shell por padrão (nologin) e, se tiverem login
+# de deploy (site deploy-key), só com chave em /etc/ssh/authorized_keys/ — uma chave plantada
+# por webshell em ~/.ssh/authorized_keys é ignorada — e sem túneis.
+cat > /etc/ssh/sshd_config.d/98-site-users.conf <<'EOF'
+# Gerenciado por setup.sh
+Match Group siteusers
+    AuthorizedKeysFile /etc/ssh/authorized_keys/%u
+    AllowTcpForwarding no
+    AllowAgentForwarding no
+    AllowStreamLocalForwarding no
+    PermitTunnel no
+    X11Forwarding no
 EOF
 
 # Match block em arquivo separado (por último), para não capturar outras diretivas
@@ -393,10 +429,15 @@ log "Firewall (UFW) e fail2ban"
 ufw --force default deny incoming >/dev/null
 ufw --force default allow outgoing >/dev/null
 ufw allow 22/tcp  >/dev/null
-ufw allow 80/tcp  >/dev/null
-ufw allow 443/tcp >/dev/null
+[[ $CF_ONLY == 1 ]] || { ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; }
 ufw --force enable >/dev/null
-ok "UFW: 22, 80, 443"
+/usr/local/sbin/update-cloudflare-ips || true
+if [[ $CF_ONLY == 1 ]]; then
+  ufw status | grep -q "# cloudflare" || die "UFW: não foi possível liberar os IPs da Cloudflare (sem rede?) — rode de novo ou use CF_ONLY=0"
+  ok "UFW: 22 (todos); 80/443 só Cloudflare (CF_ONLY=1)"
+else
+  ok "UFW: 22, 80, 443 (CF_ONLY=0)"
+fi
 
 cat > /etc/fail2ban/jail.d/sites.local <<'EOF'
 # Gerenciado por setup.sh
@@ -415,6 +456,13 @@ systemctl restart fail2ban
 ok "fail2ban (sshd)"
 
 # -----------------------------------------------------------------------------
+log "Cron"
+# Só o root usa "crontab". Tarefas de sites (ex.: Laravel) ficam em /etc/cron.d/<usuario>, gerenciadas
+# pelo root — um invasor com o usuário do site não consegue se reinstalar via crontab (como no CloudPanel).
+echo root > /etc/cron.allow
+chmod 644 /etc/cron.allow
+ok "crontab restrito ao root (/etc/cron.allow)"
+
 log "Logs e backups"
 cat > /etc/logrotate.d/sites <<'EOF'
 # Gerenciado por setup.sh

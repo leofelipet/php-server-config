@@ -35,6 +35,7 @@ site sftp-add exemplo.com.br joao   # acesso FileZilla (gera senha; --key "ssh-e
 site ssl exemplo.com.br --cert origin.pem --key origin.key
 site wp exemplo.com.br plugin list
 site run app.exemplo.com.br -- php artisan migrate --force
+site deploy-key app.exemplo.com.br --key "ssh-ed25519 ..."   # deploy por SSH (CI) como usuário do site
 site help
 ```
 
@@ -74,20 +75,34 @@ site db-import dominio.com.br site.sql.gz
 site info dominio.com.br                  # atualize wp-config.php / .env com o novo banco/usuário/senha
 ```
 
-Para Laravel com web root em `public/`, crie com `--laravel`. Cron do Laravel: `crontab -u <usuario_do_site> -e`.
+Para Laravel com web root em `public/`, crie com `--laravel`.
+
+## Regras de segurança (valem para todos os sites)
+
+- **Cron:** só o root usa `crontab`. Tarefas de um site vão em `/etc/cron.d/<usuario_do_site>`, ex.:
+  `* * * * * <usuario> cd /srv/www/<dominio>/htdocs && php artisan schedule:run >/dev/null 2>&1`
+- **Usuário do site não tem login SSH.** Para deploy automatizado (GitHub Actions etc.), use `site deploy-key`;
+  só a chave cadastrada ali funciona (chaves em `~/.ssh/authorized_keys` são ignoradas).
+- **WordPress não executa comandos do sistema** (`exec`, `shell_exec`, `proc_open`… desativados no PHP-FPM do site).
+- **Laravel:** o nginx só executa `public/index.php`; outros `.php` em `public/` retornam 404.
+- **Origem só pela Cloudflare (`CF_ONLY=1`, padrão):** o firewall aceita 80/443 apenas dos IPs da Cloudflare
+  (atualizados toda semana por `update-cloudflare-ips`). **Todo registro DNS do servidor precisa estar "proxied"
+  (nuvem laranja)** — com nuvem cinza o site fica inacessível. O SSH/SFTP (porta 22) não é afetado.
+  Para desligar: `CF_ONLY=0` em `/etc/site/site.conf` e rodar `update-cloudflare-ips` (ou `CF_ONLY=0 bash setup.sh`).
+
+Para aplicar as regras em sites criados antes delas: `site regen --all`.
 
 ## Upload de arquivos grandes (ex: All-in-One WP Migration)
 
 O servidor aceita uploads de até **1 GB** (`upload_max_filesize`, `post_max_size` e `client_max_body_size`; altere com `UPLOAD_MAX` e rode o setup de novo).
 
 **Atenção: a Cloudflare (planos Free/Pro) recusa requisições acima de 100 MB** (erro 413), independentemente do servidor.
-Para enviar um arquivo maior pelo navegador, passe por fora da Cloudflare temporariamente:
+Com `CF_ONLY=1` (padrão) não dá para contornar a Cloudflare pelo navegador. Para arquivos maiores:
 
-- **arquivo hosts** (recomendado): no seu computador, adicione `IP_DO_SERVIDOR  exemplo.com.br` ao
-  `/etc/hosts` (Windows: `C:\Windows\System32\drivers\etc\hosts`), faça o upload e remova a linha.
-  Como o certificado é Let's Encrypt, o HTTPS continua válido.
-- ou deixe o registro DNS como *DNS only* (nuvem cinza) durante a importação.
-- ou envie o arquivo por SFTP (ex: para `wp-content/ai1wm-backups/`) e restaure pelo painel do plugin.
+- **SFTP** (recomendado): envie para `wp-content/ai1wm-backups/` e restaure pelo painel do plugin
+  (ou, como root, `site wp exemplo.com.br ai1wm restore arquivo.wpress`).
+- ou, temporariamente, `CF_ONLY=0` + arquivo `hosts` (`IP_DO_SERVIDOR  exemplo.com.br`) ou nuvem cinza;
+  ao terminar, volte `CF_ONLY=1` e rode `update-cloudflare-ips`.
 
 ## Envio de e-mail
 

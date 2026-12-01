@@ -10,8 +10,10 @@ Contexto: alguns sites (mistura WordPress/Laravel, todos MySQL) atrás da Cloudf
 ## Fluxo de mudança
 
 1. Editar `bin/site` / `setup.sh` localmente; `bash -n` em ambos.
-2. Testar no **servidor de laboratório** (nunca direto em produção): copiar e rodar
+2. Testar no **servidor de laboratório**: copiar e rodar
    `scp -r . root@LAB:/root/php-server-config/ && ssh root@LAB 'bash /root/php-server-config/setup.sh'`
+   **Antes**, confirmar que a máquina está zerada (`ss -ltnp`, `docker ps`, `systemctl list-units --type=service --state=running`); se não estiver, parar e perguntar.
+   Sem laboratório disponível, o responsável pode autorizar aplicar direto em produção: backup das configs, um item por vez, testar e reverter na hora.
 3. Se mudou template de vhost/pool: `site regen --all`.
 4. Validar de verdade (curl com `--resolve`, login SFTP, `wp core verify-checksums`), não só "rodou sem erro".
 5. Atualizar `README.md` (uso) e este arquivo (decisões) quando algo mudar.
@@ -33,6 +35,11 @@ Dados do laboratório atual (IP, domínio de teste): ver `CLAUDE.local.md` (fora
 **Isolamento / permissões**
 - Um pool PHP-FPM por site rodando como o usuário do site; socket `/run/php/site-<user>.sock` (independe da versão PHP → trocar versão não mexe no vhost).
 - `www-data` (nginx) é adicionado ao grupo de cada site; nada é world-readable (`o=`).
+- Usuário do site **sem login** (`/usr/sbin/nologin`) e no grupo `siteusers`; comandos rodam via `site run/shell/wp` (runuser). Exceção: com `site deploy-key` (CI/CD) ganha `/bin/bash`, só com chave em `/etc/ssh/authorized_keys/<user>` (`restrict`). `98-site-users.conf` (Match Group siteusers) ignora `~/.ssh/authorized_keys` e proíbe túneis. `site regen` aplica isso a sites antigos.
+  Por quê: na invasão do servidor CloudPanel (2026-11) o webshell virou root via sudo e o backdoor (gsocket) persistia no crontab/.bashrc do usuário do site.
+- **`/etc/cron.allow` = root**: usuários de site não usam `crontab`; tarefas de site em `/etc/cron.d/<usuario>`.
+- **WordPress: `disable_functions` (exec, system, shell_exec, passthru, proc_open, popen, pcntl_exec) no pool**. Laravel/PHP genérico não (apps próprios podem usar exec — ex. pdftotext; `poppler-utils` instalado pelo setup).
+- **Laravel: nginx só executa `/index.php`**; qualquer outro `.php` em `public/` → 404 (no CloudPanel havia ~15 webshells em `public/`).
 - **umask 0007 em todo lugar** (systemd override do php-fpm, `internal-sftp -u 0007`, `as_site`): arquivos criados por PHP e por SFTP ficam editáveis pelo grupo. Bug já ocorrido: `umask 077` vazou de uma função e deixou tudo ilegível para o nginx — nunca usar `umask` global fora de subshell.
 
 **SFTP**
@@ -58,7 +65,7 @@ Dados do laboratório atual (IP, domínio de teste): ver `CLAUDE.local.md` (fora
 **Nginx**
 - `setup.sh` escreve o `nginx.conf` inteiro (o do Debian já define gzip/ssl/server_tokens e causava diretivas duplicadas). Original salvo em `nginx.conf.dist`.
 - Default server devolve 444 / `ssl_reject_handshake` para hosts desconhecidos.
-- IP real da Cloudflare: `/usr/local/sbin/update-cloudflare-ips` (cron semanal).
+- IP real da Cloudflare: `/usr/local/sbin/update-cloudflare-ips` (cron semanal). Com `CF_ONLY=1` (padrão, em `site.conf`) o mesmo script mantém o UFW: 80/443 só das faixas da Cloudflare (regras com comentário `cloudflare`), removendo o `allow 80/443` geral **depois** de liberar as faixas; se o download da lista falhar, não mexe em nada. Let's Encrypt HTTP-01 continua funcionando (validação passa pela CF). Consequência: nuvem cinza = site fora do ar; teste pré-virada é feito de dentro do servidor (`curl --resolve dominio:443:127.0.0.1`).
 - Personalização por site sem perder em `regen`: `/etc/nginx/sites-custom/<dominio>/*.conf`.
 
 **Uploads**
@@ -71,6 +78,7 @@ Dados do laboratório atual (IP, domínio de teste): ver `CLAUDE.local.md` (fora
 
 ## Fora de escopo / pendências conhecidas
 - Envio de e-mail: servidor não envia direto; usar SMTP autenticado (WP Mail SMTP / `MAIL_*` do Laravel).
-- Backup é só local (`/var/backups/sites`, 7 dias). Backup externo (restic/borg) ainda não implementado.
+- Backup é só local (`/var/backups/sites`, 7 dias). **Pendente:** backup externo (restic → bucket em outro projeto/provedor).
+- **Pendente:** verificação diária de integridade com alerta (`wp core/plugin verify-checksums`, `git status` nos sites com Git, `.php` em `uploads/`, binários/arquivos ocultos novos), notificando por Pushover ou similar.
 - Sem monitoramento (Uptime Kuma etc.) e sem fila/worker gerenciado para Laravel (`crontab -u <user>` manual).
 - Plano original de referência: documento interno (fora do Git; ver `CLAUDE.local.md`).

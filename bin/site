@@ -104,11 +104,43 @@ php_admin_value[upload_tmp_dir]     = $SITE_DIR/tmp
 php_admin_value[sys_temp_dir]       = $SITE_DIR/tmp
 php_admin_value[session.save_path]  = $SITE_DIR/tmp/sessions
 EOF
+  # WordPress não precisa executar comandos do sistema; um webshell também não poderá.
+  # (Laravel/PHP genérico ficam de fora: apps próprios podem depender de exec/proc_open.)
+  if [[ $TYPE == wordpress ]]; then
+    echo "php_admin_value[disable_functions]  = $WP_DISABLE_FUNCTIONS" >> "/etc/php/$v/fpm/pool.d/$DOMAIN.conf"
+  fi
+}
+
+WP_DISABLE_FUNCTIONS="exec,system,shell_exec,passthru,proc_open,popen,pcntl_exec"
+
+# Usuário do site não tem login (shell nologin), exceto se tiver chave de deploy
+# em /etc/ssh/authorized_keys/<usuario> (ver: site deploy-key).
+deploy_key_file() { echo "/etc/ssh/authorized_keys/$SITE_USER"; }
+apply_user_shell() {
+  # grupo siteusers: sshd só aceita chaves de /etc/ssh/authorized_keys/ e sem túneis (setup.sh)
+  getent group siteusers >/dev/null || groupadd --system siteusers
+  id -nG "$SITE_USER" | grep -qw siteusers || usermod -aG siteusers "$SITE_USER"
+  local sh=/usr/sbin/nologin
+  [[ -s $(deploy_key_file) ]] && sh=/bin/bash
+  [[ $(getent passwd "$SITE_USER" | cut -d: -f7) == "$sh" ]] || usermod -s "$sh" "$SITE_USER"
 }
 
 write_vhost() {
-  local names="$DOMAIN${ALIASES:+ $ALIASES}" snippet
+  local names="$DOMAIN${ALIASES:+ $ALIASES}" snippet php_loc
   case $TYPE in wordpress) snippet=wordpress ;; laravel) snippet=laravel ;; *) snippet=generic ;; esac
+  # Laravel: só o front controller executa PHP; qualquer outro .php em public/ (ex.: webshell) dá 404
+  if [[ $TYPE == laravel ]]; then
+    php_loc="location = /index.php {
+        include snippets/php-site.conf;
+        fastcgi_pass unix:$(sock_of);
+    }
+    location ~ \\.php\$ { return 404; }"
+  else
+    php_loc="location ~ \\.php\$ {
+        include snippets/php-site.conf;
+        fastcgi_pass unix:$(sock_of);
+    }"
+  fi
   install -d -m 755 "/etc/nginx/sites-custom/$DOMAIN"
   cat > "/etc/nginx/sites-available/$DOMAIN.conf" <<EOF
 # Gerenciado por "site" — NÃO edite; personalizações em /etc/nginx/sites-custom/$DOMAIN/*.conf
@@ -140,10 +172,7 @@ server {
     include snippets/site-security.conf;
     include snippets/$snippet.conf;
 
-    location ~ \.php\$ {
-        include snippets/php-site.conf;
-        fastcgi_pass unix:$(sock_of);
-    }
+    $php_loc
 }
 EOF
   ln -sf "/etc/nginx/sites-available/$DOMAIN.conf" "/etc/nginx/sites-enabled/$DOMAIN.conf"
@@ -204,6 +233,8 @@ ${c_b}Manutenção${c_0}
   site wp <dominio> <args>             WP-CLI   (ex: site wp ex.com.br plugin list)
   site shell <dominio>                 shell como usuário do site
   site git-key <dominio>               gera/mostra chave SSH de deploy (GitHub/GitLab)
+  site deploy-key <dominio> --key "..." libera login SSH do usuário do site só p/ essa chave (CI/CD)
+                                       (--remove desativa; sem chave o usuário do site não tem login)
   site fix-perms <dominio>             corrige dono/permissões dos arquivos
   site regen <dominio>|--all           reescreve vhost nginx e pool PHP a partir dos templates
   site db-import <dominio> <arq.sql[.gz|.zst]>
@@ -261,7 +292,9 @@ cmd_create() {
   log "Criando $DOMAIN ($TYPE, PHP $PHP, usuário $SITE_USER)"
 
   # usuário e diretórios
-  useradd --create-home --home-dir "/home/$SITE_USER" --shell /bin/bash --user-group "$SITE_USER"
+  # sem shell de login: comandos rodam via "site run/shell" (runuser); deploy por SSH: site deploy-key
+  getent group siteusers >/dev/null || groupadd --system siteusers
+  useradd --create-home --home-dir "/home/$SITE_USER" --shell /usr/sbin/nologin --user-group --groups siteusers "$SITE_USER"
   chmod 750 "/home/$SITE_USER"
   usermod -aG "$SITE_USER" www-data
   install -d -o root -g root -m 755 "$SITE_DIR"              # raiz do chroot SFTP (precisa ser do root)
@@ -666,9 +699,37 @@ cmd_regen() {
     local f; for f in "$SITES_DIR"/*.env; do [[ -e $f ]] && "$0" regen "$(basename "$f" .env)"; done; return
   fi
   load_site "$d"
-  write_vhost; write_pool "$PHP"
+  write_vhost; write_pool "$PHP"; apply_user_shell
   systemctl reload "php$PHP-fpm"; reload_nginx
   ok "configuração de $DOMAIN regerada"
+}
+
+# chave SSH para deploy automatizado (ex.: GitHub Actions) entrando como o usuário do site
+cmd_deploy_key() {
+  need_root; load_site "${1:-}"; shift || true
+  local key="" remove=0
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --key) key=$2; shift ;;
+      --key-file) [[ -f $2 ]] || die "arquivo não encontrado: $2"; key=$(cat "$2"); shift ;;
+      --remove) remove=1 ;;
+      *) die "opção desconhecida: $1" ;;
+    esac; shift
+  done
+  local f; f=$(deploy_key_file)
+  if (( remove )); then
+    rm -f "$f"; apply_user_shell; pkill -u "$SITE_USER" -x sshd-session 2>/dev/null || true
+    ok "deploy por SSH desativado para $DOMAIN (usuário $SITE_USER sem login)"; return
+  fi
+  if [[ -z $key ]]; then
+    if [[ -s $f ]]; then echo "Chave(s) de deploy de $DOMAIN:"; ssh-keygen -l -f "$f"; else echo "Nenhuma chave de deploy para $DOMAIN."; fi
+    echo "Uso: site deploy-key $DOMAIN --key \"ssh-ed25519 ...\" | --key-file arq | --remove"; return
+  fi
+  key=${key#restrict }
+  ssh-keygen -l -f /dev/stdin <<<"$key" >/dev/null 2>&1 || die "chave SSH pública inválida"
+  printf 'restrict %s\n' "$key" > "$f"; chmod 644 "$f"
+  apply_user_shell
+  ok "deploy por SSH ativo: $SITE_USER@$(hostname -I | awk '{print $1}')  (pasta: $SITE_DIR/htdocs)"
 }
 
 cmd_fix_perms() {
@@ -747,6 +808,7 @@ case $cmd in
   wp)           cmd_wp "$@" ;;
   shell)        cmd_shell "$@" ;;
   git-key)      cmd_git_key "$@" ;;
+  deploy-key)   cmd_deploy_key "$@" ;;
   fix-perms)    cmd_fix_perms "$@" ;;
   regen)        cmd_regen "$@" ;;
   db-import)    cmd_db_import "$@" ;;
