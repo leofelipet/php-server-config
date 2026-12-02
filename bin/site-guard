@@ -17,6 +17,7 @@
 #       site-guard --rebaseline <dominio>   aceita o estado atual como correto
 # =============================================================================
 set -uo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin   # cron roda com PATH mínimo
 
 SITES_DIR=/etc/site/sites; WWW_ROOT=/srv/www; STATE=/var/lib/site-guard
 ALERT_CONF=/etc/site/alert.conf
@@ -76,9 +77,13 @@ check_site() {
         | sed 's/^Warning: /WP: /' >> "$F"
       find "$D/wp-content/uploads" -type f \( -iname "*.ph*" -o -name ".htaccess" -o -name ".user.ini" \) 2>/dev/null | sed 's/^/UPLOADS-EXECUTAVEL: /' >> "$F"
       local adm="$STATE/$DOMAIN.admins" cur
-      cur=$(site wp "$DOMAIN" user list --role=administrator --field=user_login 2>/dev/null | sort)
-      if [[ -f $adm ]]; then comm -13 "$adm" <(printf '%s\n' "$cur") | sed 's/^/ADMIN-NOVO: /' >> "$F"; fi
-      printf '%s\n' "$cur" > "$adm"
+      cur=$(site wp "$DOMAIN" user list --role=administrator --field=user_login 2>/dev/null | sed '/^$/d' | sort)
+      if [[ -z $cur ]]; then
+        echo "FALHA-VERIFICACAO: não foi possível listar administradores" >> "$F"   # não sobrescreve a linha de base
+      else
+        if [[ -f $adm ]]; then comm -13 "$adm" <(printf '%s\n' "$cur") | sed 's/^/ADMIN-NOVO: /' >> "$F"; fi
+        printf '%s\n' "$cur" > "$adm"
+      fi
       ;;
     laravel)
       ( cd "$D" && runuser -u "$SITE_USER" -- git status --porcelain 2>/dev/null | grep -vE '\.last_good_sha$' | sed 's/^/GIT: /' ) >> "$F"
