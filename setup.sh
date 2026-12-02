@@ -463,6 +463,44 @@ echo root > /etc/cron.allow
 chmod 644 /etc/cron.allow
 ok "crontab restrito ao root (/etc/cron.allow)"
 
+log "Antimalware e integridade (ClamAV + LMD + site-guard)"
+# ClamAV sem o daemon residente (usa ~1 GB de RAM): varredura agendada pelo site-guard
+apt-get install -y -q clamav clamav-freshclam
+systemctl disable --now clamav-daemon >/dev/null 2>&1 || true
+systemctl enable -q --now clamav-freshclam
+# Linux Malware Detect: versão e hash fixos (sem curl|bash e sem autoatualização do programa)
+LMD_VERSION="2.0.1"; LMD_SHA256="f60171c6b095aaacd0a509199d417abf5bf768ec941b94e000e3b12439565192"
+if ! command -v maldet >/dev/null || ! maldet --version 2>/dev/null | grep -q "v$LMD_VERSION"; then
+  tmp=$(mktemp -d)
+  curl -fsSLo "$tmp/lmd.tgz" "https://github.com/rfxn/linux-malware-detect/archive/refs/tags/v$LMD_VERSION.tar.gz"
+  [[ "$(sha256sum "$tmp/lmd.tgz" | cut -d' ' -f1)" == "$LMD_SHA256" ]] || die "checksum do LMD $LMD_VERSION não confere"
+  tar -xzf "$tmp/lmd.tgz" -C "$tmp"
+  ( cd "$tmp/linux-malware-detect-$LMD_VERSION" && ./install.sh >/dev/null )
+  rm -rf "$tmp"
+fi
+C=/usr/local/maldetect/conf.maldet
+for kv in scan_clamscan=1 quarantine_hits=0 quarantine_clean=0 email_alert=0 autoupdate_version=0 \
+          autoupdate_signatures=1 scan_cpunice=15 scan_ionice=6 scan_max_filesize=4096k; do
+  k=${kv%%=*}; v=${kv#*=}
+  if grep -qE "^$k=" "$C"; then sed -i -E "s|^$k=.*|$k=\"$v\"|" "$C"; else echo "$k=\"$v\"" >> "$C"; fi
+done
+rm -f /etc/cron.daily/maldet     # o site-guard faz a varredura (e só de /srv/www)
+install -m 755 "$SCRIPT_DIR/bin/site-guard" /usr/local/sbin/site-guard
+cat > /etc/cron.d/site-guard <<'EOF'
+# Gerenciado por setup.sh — varredura de malware + integridade dos sites (04:20)
+20 4 * * * root nice -n 10 ionice -c3 /usr/local/sbin/site-guard >> /var/log/site-guard.log 2>&1
+EOF
+cat > /etc/logrotate.d/site-guard <<'EOF'
+/var/log/site-guard.log {
+    monthly
+    rotate 6
+    missingok
+    notifempty
+    compress
+}
+EOF
+ok "ClamAV + LMD $LMD_VERSION + site-guard (04:20); alertas: crie /etc/site/alert.conf (PUSHOVER_TOKEN / PUSHOVER_USER)"
+
 log "Logs e backups"
 cat > /etc/logrotate.d/sites <<'EOF'
 # Gerenciado por setup.sh

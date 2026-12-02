@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  site-guard — verificação diária de malware e integridade dos sites
+#  Instalado por setup.sh em /usr/local/sbin/site-guard (cron 04:20).
+#
+#  1) Varredura de malware: Linux Malware Detect (LMD) + ClamAV em /srv/www
+#  2) Integridade por tipo de site:
+#       wordpress : checksums do core/plugins, administradores novos, .php em uploads
+#       laravel   : alterações no Git, .php fora do index.php em public/
+#       static    : hash (sha256) de todos os arquivos vs. linha de base
+#       todos     : binários ELF dentro do site
+#  3) Alerta (Pushover, se /etc/site/alert.conf existir) só quando aparece algo
+#     NOVO; uma vez por semana (segunda) manda um "tudo ok" de vida.
+#
+#  Uso: site-guard                 roda tudo
+#       site-guard --test-alert    manda uma mensagem de teste
+#       site-guard --rebaseline <dominio>   aceita o estado atual como correto
+# =============================================================================
+set -uo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin   # cron roda com PATH mínimo
+
+SITES_DIR=/etc/site/sites; WWW_ROOT=/srv/www; STATE=/var/lib/site-guard
+ALERT_CONF=/etc/site/alert.conf
+[[ -f /etc/site/site.conf ]] && . /etc/site/site.conf
+install -d -m 700 "$STATE"
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >&2; }   # stderr: não polui as substituições de comando
+
+alert() {  # alert <prioridade 0|1> <título> <mensagem>
+  local prio=$1 title=$2 msg=$3
+  log "ALERTA[$prio] $title: ${msg//$'\n'/ | }"
+  [[ -r $ALERT_CONF ]] || return 0
+  local PUSHOVER_TOKEN="" PUSHOVER_USER=""; . "$ALERT_CONF"
+  [[ -n $PUSHOVER_TOKEN && -n $PUSHOVER_USER ]] || return 0
+  curl -fsS --max-time 20 -o /dev/null https://api.pushover.net/1/messages.json \
+    --form-string "token=$PUSHOVER_TOKEN" --form-string "user=$PUSHOVER_USER" \
+    --form-string "title=$title" --form-string "message=${msg:0:900}" \
+    --form-string "priority=$prio" || log "AVISO: falha ao enviar o alerta (Pushover)"
+}
+
+if [[ ${1:-} == --test-alert ]]; then alert 0 "site-guard: teste" "Alerta de teste de $(hostname) — se você recebeu, está funcionando."; exit 0; fi
+if [[ ${1:-} == --rebaseline ]]; then
+  [[ -n ${2:-} ]] || { echo "uso: site-guard --rebaseline <dominio>"; exit 1; }
+  rm -f "$STATE/$2".*; echo "linha de base de $2 apagada; será recriada na próxima execução"; exit 0
+fi
+
+TOTAL_ITENS=0; TOTAL_NOVOS=0
+
+# aceita linhas de findings (stdin) e devolve só as novas; 1ª vez cria a linha de base
+novos() {  # novos <dominio>
+  local d=$1 ack="$STATE/$1.ack" cur new
+  cur=$(sort -u)
+  if [[ ! -f $ack ]]; then
+    printf '%s\n' "$cur" | sed '/^$/d' > "$ack"
+    n=$(sed '/^$/d' "$ack" | wc -l); log "$d: linha de base criada ($n itens)"
+    (( n > 0 )) && alert 0 "site-guard: $d (linha de base)" "Linha de base criada com $n item(ns) para revisão:"$'\n'"$(head -8 "$ack")"
+    return 0
+  fi
+  new=$(comm -23 <(printf '%s\n' "$cur" | sed '/^$/d') <(sort -u "$ack"))
+  if [[ -n $new ]]; then
+    printf '%s\n' "$new" >> "$ack"; sort -u -o "$ack" "$ack"
+    echo "$new"
+  fi
+}
+
+check_site() {
+  local f=$1 DOMAIN TYPE SITE_USER; # shellcheck disable=SC1090
+  . "$f"
+  local D="$WWW_ROOT/$DOMAIN/htdocs" out="" new
+  [[ -d $D ]] || { log "$DOMAIN: pasta não encontrada"; return; }
+  local F=$(mktemp)
+
+  case $TYPE in
+    wordpress)
+      { site wp "$DOMAIN" core verify-checksums 2>&1; site wp "$DOMAIN" plugin verify-checksums --all 2>&1; } \
+        | grep -E "doesn.t verify against checksum|should not exist|File was added|File is missing|Checksum does not match|File doesn.t exist" \
+        | sed 's/^Warning: /WP: /' >> "$F"
+      find "$D/wp-content/uploads" -type f \( -iname "*.ph*" -o -name ".htaccess" -o -name ".user.ini" \) 2>/dev/null | sed 's/^/UPLOADS-EXECUTAVEL: /' >> "$F"
+      local adm="$STATE/$DOMAIN.admins" cur
+      cur=$(site wp "$DOMAIN" user list --role=administrator --field=user_login 2>/dev/null | sed '/^$/d' | sort)
+      if [[ -z $cur ]]; then
+        echo "FALHA-VERIFICACAO: não foi possível listar administradores" >> "$F"   # não sobrescreve a linha de base
+      else
+        if [[ -f $adm ]]; then comm -13 "$adm" <(printf '%s\n' "$cur") | sed 's/^/ADMIN-NOVO: /' >> "$F"; fi
+        printf '%s\n' "$cur" > "$adm"
+      fi
+      ;;
+    laravel)
+      ( cd "$D" && runuser -u "$SITE_USER" -- git status --porcelain 2>/dev/null | grep -vE '\.last_good_sha$' | sed 's/^/GIT: /' ) >> "$F"
+      find "$D/public" -type f -iname "*.ph*" ! -path "$D/public/index.php" 2>/dev/null | sed 's/^/PHP-EXTRA-EM-PUBLIC: /' >> "$F"
+      ;;
+    static)
+      local man="$STATE/$DOMAIN.manifest" cur
+      cur=$(cd "$D" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum)
+      if [[ -f $man ]]; then
+        diff <(cat "$man") <(printf '%s\n' "$cur") | grep -E '^[<>]' | awk '{print $1" "$3}' | sed -E 's#^< #REMOVIDO/ALTERADO: #; s#^> #NOVO/ALTERADO: #' >> "$F"
+      fi
+      printf '%s\n' "$cur" > "$man"
+      find "$D" -type f \( -iname "*.ph*" -o -name ".htaccess" \) 2>/dev/null | sed 's/^/PHP-EM-SITE-ESTATICO: /' >> "$F"
+      ;;
+  esac
+  find "$D" -type f -size +10k -exec sh -c 'head -c4 "$1" | grep -q "^.ELF" && echo "ELF: $1"' _ {} \; 2>/dev/null >> "$F"
+
+  local n_items; n_items=$(sed '/^$/d' "$F" | wc -l); TOTAL_ITENS=$((TOTAL_ITENS + n_items))
+  new=$(novos "$DOMAIN" < "$F")
+  rm -f "$F"
+  if [[ -n $new ]]; then
+    TOTAL_NOVOS=$((TOTAL_NOVOS + $(printf '%s\n' "$new" | wc -l)))
+    alert 1 "site-guard: $DOMAIN" "Novidade na integridade de $DOMAIN:"$'\n'"$(printf '%s\n' "$new" | head -12)"
+  fi
+  log "$DOMAIN ($TYPE): ok"
+}
+
+log "==== site-guard iniciado ===="
+for f in "$SITES_DIR"/*.env; do [[ -e $f ]] && check_site "$f"; done
+
+# varredura de malware (LMD + ClamAV)
+if command -v maldet >/dev/null; then
+  SCAN=$(maldet -a "$WWW_ROOT" 2>&1); echo "$SCAN" | tail -4 | sed 's/^/  [maldet] /'
+  HITS=$(grep -oE "malware hits [0-9]+" <<<"$SCAN" | tail -1 | grep -oE "[0-9]+" || echo 0)
+  FILES=$(grep -oE "files [0-9]+" <<<"$SCAN" | tail -1 | grep -oE "[0-9]+" || echo 0)
+  if [[ ${HITS:-0} -gt 0 ]]; then
+    SID=$(grep -oE "maldet --report [0-9.-]+" <<<"$SCAN" | tail -1 | awk '{print $3}')
+    LIST=$(maldet --report "$SID" 2>/dev/null | grep -E "^\{|: /" | sed -E 's/\s+/ /g' | head -40)
+    NOVOS=$(printf '%s\n' "$LIST" | sed 's/^/AV: /' | novos "malware")
+    [[ -n $NOVOS ]] && { TOTAL_NOVOS=$((TOTAL_NOVOS + 1)); alert 1 "site-guard: MALWARE detectado" "LMD/ClamAV: $HITS arquivo(s). Novos:"$'\n'"$(printf '%s\n' "$NOVOS" | head -10 | cut -c1-200)"; }
+  fi
+else
+  log "AVISO: maldet não instalado"; HITS=0; FILES=0
+fi
+
+# sinal de vida semanal (segunda-feira)
+if [[ $(date +%u) == 1 ]]; then
+  alert -1 "site-guard: tudo em ordem" "Execução de $(date +%F): $(ls "$SITES_DIR"/*.env | wc -l) sites, ${FILES:-?} arquivos varridos, ${HITS:-0} detecções de malware, $TOTAL_NOVOS novidade(s) de integridade."
+fi
+log "==== site-guard concluído: novidades=$TOTAL_NOVOS itens_conhecidos=$TOTAL_ITENS malware=${HITS:-0} arquivos=${FILES:-?} ===="

@@ -93,6 +93,20 @@ Para Laravel com web root em `public/`, crie com `--laravel`.
 
 Para aplicar as regras em sites criados antes delas: `site regen --all`.
 
+## Antimalware e integridade
+
+`site-guard` roda toda noite (04:20): varredura ClamAV + Linux Malware Detect em `/srv/www` e verificação de integridade de cada site
+(checksums do WordPress, administradores novos, alterações no Git do Laravel, hash dos arquivos de sites estáticos).
+Log: `/var/log/site-guard.log`. Para receber alertas no celular, crie `/etc/site/alert.conf` (root, 600):
+
+```
+PUSHOVER_TOKEN="<token da aplicação>"
+PUSHOVER_USER="<chave do usuário>"
+```
+
+`site-guard --test-alert` testa o envio; `site-guard --rebaseline <dominio>` aceita o estado atual de um site
+(use depois de atualizar um site estático ou de uma mudança legítima).
+
 ## Upload de arquivos grandes (ex: All-in-One WP Migration)
 
 O servidor aceita uploads de até **1 GB** (`upload_max_filesize`, `post_max_size` e `client_max_body_size`; altere com `UPLOAD_MAX` e rode o setup de novo).
